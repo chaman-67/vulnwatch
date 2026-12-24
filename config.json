@@ -1,0 +1,380 @@
+{
+  "min_cvss": 7.0,
+  "alert_unscored": false,
+  "alert_max_age_days": 30,
+  "max_alerts_per_run": 25,
+  "notify": {
+    "whatsapp": {
+      "provider": "waha",
+      "base_url": "http://waha:3000",
+      "api_key": "",
+      "session": "default",
+      "instance": "vulnwatch",
+      "group_id": "",
+      "delay_seconds": 3
+    },
+    "cliq_webhook_url": "",
+    "slack_webhook_url": "",
+    "webhook_url": "",
+    "email": {
+      "host": "",
+      "port": 587,
+      "starttls": true,
+      "username": "",
+      "password": "",
+      "from": "",
+      "to": []
+    }
+  },
+  "watch": [
+    {
+      "name": "Magento / Adobe Commerce",
+      "match": [
+        {
+          "vendor": "adobe",
+          "product": "*commerce*"
+        },
+        {
+          "vendor": "*",
+          "product": "magento*"
+        }
+      ],
+      "keywords": [
+        "\\bmagento\\b",
+        "\\badobe commerce\\b"
+      ]
+    },
+    {
+      "name": "PHP",
+      "match": [
+        {
+          "vendor": "php",
+          "product": "php"
+        },
+        {
+          "vendor": "php_group",
+          "product": "php"
+        }
+      ]
+    },
+    {
+      "name": "nginx",
+      "match": [
+        {
+          "vendor": "f5",
+          "product": "nginx*"
+        },
+        {
+          "vendor": "nginx",
+          "product": "*"
+        }
+      ],
+      "keywords": [
+        "\\bnginx\\b(?! ui| proxy manager)"
+      ]
+    },
+    {
+      "name": "Apache HTTP Server",
+      "match": [
+        {
+          "vendor": "apache*",
+          "product": "*http_server"
+        }
+      ],
+      "keywords": [
+        "\\bApache HTTP Server\\b"
+      ]
+    },
+    {
+      "name": "OpenSSL",
+      "match": [
+        {
+          "vendor": "openssl*",
+          "product": "openssl"
+        }
+      ]
+    },
+    {
+      "name": "OpenSSH",
+      "match": [
+        {
+          "vendor": "openbsd",
+          "product": "openssh"
+        },
+        {
+          "vendor": "*",
+          "product": "openssh"
+        }
+      ]
+    },
+    {
+      "name": "MariaDB / MySQL",
+      "match": [
+        {
+          "vendor": "mariadb",
+          "product": "*"
+        },
+        {
+          "vendor": "oracle",
+          "product": "mysql*"
+        }
+      ]
+    },
+    {
+      "name": "PostgreSQL",
+      "match": [
+        {
+          "vendor": "postgresql*",
+          "product": "postgresql"
+        }
+      ]
+    },
+    {
+      "name": "Redis",
+      "match": [
+        {
+          "vendor": "redis",
+          "product": "redis"
+        }
+      ]
+    },
+    {
+      "name": "Varnish",
+      "match": [
+        {
+          "vendor": "varnish*",
+          "product": "varnish*"
+        }
+      ]
+    },
+    {
+      "name": "Elasticsearch / OpenSearch",
+      "match": [
+        {
+          "vendor": "elastic",
+          "product": "elasticsearch"
+        },
+        {
+          "vendor": "*",
+          "product": "opensearch"
+        }
+      ]
+    },
+    {
+      "name": "Zimbra",
+      "match": [
+        {
+          "vendor": "*",
+          "product": "zimbra*"
+        },
+        {
+          "vendor": "zimbra",
+          "product": "*"
+        }
+      ],
+      "keywords": [
+        "\\bzimbra\\b"
+      ]
+    },
+    {
+      "name": "Mail stack (Exim / Postfix / Dovecot / Roundcube)",
+      "match": [
+        {
+          "vendor": "exim",
+          "product": "exim"
+        },
+        {
+          "vendor": "*",
+          "product": "postfix"
+        },
+        {
+          "vendor": "*",
+          "product": "dovecot"
+        },
+        {
+          "vendor": "roundcube",
+          "product": "*"
+        }
+      ]
+    },
+    {
+      "name": "cPanel / WHM / Webmin / Virtualmin",
+      "match": [
+        {
+          "vendor": "cpanel",
+          "product": "*"
+        },
+        {
+          "vendor": "webmin",
+          "product": "*"
+        },
+        {
+          "vendor": "*",
+          "product": "virtualmin"
+        }
+      ],
+      "keywords": [
+        "\\bcpanel\\b",
+        "\\bwebmin\\b",
+        "\\bvirtualmin\\b"
+      ]
+    },
+    {
+      "name": "ProFTPD / Pure-FTPd",
+      "match": [
+        {
+          "vendor": "proftpd*",
+          "product": "*"
+        },
+        {
+          "vendor": "*",
+          "product": "pure-ftpd"
+        }
+      ]
+    },
+    {
+      "name": "WordPress core",
+      "match": [
+        {
+          "vendor": "wordpress",
+          "product": "wordpress"
+        }
+      ]
+    },
+    {
+      "name": "phpMyAdmin",
+      "match": [
+        {
+          "vendor": "phpmyadmin",
+          "product": "*"
+        }
+      ]
+    },
+    {
+      "name": "Proxmox / Virtualizor",
+      "match": [
+        {
+          "vendor": "proxmox",
+          "product": "*"
+        }
+      ],
+      "keywords": [
+        "\\bvirtualizor\\b",
+        "\\bproxmox\\b"
+      ]
+    },
+    {
+      "name": "Docker / containerd / runc",
+      "match": [
+        {
+          "vendor": "docker",
+          "product": "*"
+        },
+        {
+          "vendor": "*",
+          "product": "containerd"
+        },
+        {
+          "vendor": "*",
+          "product": "runc"
+        },
+        {
+          "vendor": "moby*",
+          "product": "*"
+        }
+      ]
+    },
+    {
+      "name": "Node.js",
+      "match": [
+        {
+          "vendor": "nodejs",
+          "product": "node*"
+        },
+        {
+          "vendor": "node.js",
+          "product": "*"
+        }
+      ]
+    },
+    {
+      "name": "Linux kernel",
+      "match": [
+        {
+          "vendor": "linux",
+          "product": "linux*"
+        }
+      ],
+      "alert_unscored": false,
+      "min_cvss": 9.0
+    },
+    {
+      "name": "Monitoring (Zabbix / n8n / GoAlert)",
+      "match": [
+        {
+          "vendor": "zabbix",
+          "product": "*"
+        },
+        {
+          "vendor": "n8n*",
+          "product": "*"
+        },
+        {
+          "vendor": "*",
+          "product": "n8n"
+        },
+        {
+          "vendor": "*",
+          "product": "goalert"
+        }
+      ]
+    },
+    {
+      "name": "GitLab",
+      "match": [
+        {
+          "vendor": "gitlab",
+          "product": "*"
+        }
+      ]
+    },
+    {
+      "name": "Microsoft IIS / SQL Server",
+      "match": [
+        {
+          "vendor": "microsoft",
+          "product": "*sql_server*"
+        },
+        {
+          "vendor": "microsoft",
+          "product": "*iis*"
+        },
+        {
+          "vendor": "microsoft",
+          "product": "internet_information_services"
+        }
+      ],
+      "min_cvss": 9.0
+    },
+    {
+      "name": "Home Assistant / TP-Link Omada",
+      "match": [
+        {
+          "vendor": "home-assistant",
+          "product": "*"
+        },
+        {
+          "vendor": "home_assistant",
+          "product": "*"
+        },
+        {
+          "vendor": "tp-link",
+          "product": "omada*"
+        }
+      ],
+      "keywords": [
+        "\\bomada\\b"
+      ]
+    }
+  ]
+}

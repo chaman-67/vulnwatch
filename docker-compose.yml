@@ -1,0 +1,88 @@
+# vulnwatch + WAHA (self-hosted WhatsApp gateway, open source "Core" edition)
+# 1. cp .env.example .env and set the keys
+# 2. docker compose up -d
+# 3. docker compose exec vulnwatch python3 /app/vulnwatch.py import --days 30
+# 4. dashboard (127.0.0.1:8095, behind nginx): Status & WhatsApp -> start session, scan QR, pick group, send test
+services:
+  vulnwatch:
+    build: .
+    image: vulnwatch-app:latest
+    restart: unless-stopped
+    environment:
+      VULNWATCH_WA_API_KEY: ${WAHA_API_KEY}
+      VULNWATCH_DATABASE_URL: postgresql://vulnwatch:${VULNWATCH_PG_PASSWORD}@db:5432/vulnwatch
+      VULNWATCH_CLIENTMAIL_SIGNATURE: ${VULNWATCH_CLIENTMAIL_SIGNATURE:-}
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - vulnwatch-data:/data
+    depends_on:
+      db: {condition: service_healthy}
+      waha: {condition: service_started}
+
+  web:
+    image: vulnwatch-app:latest
+    command: ["python3", "/app/web.py", "--listen", "0.0.0.0:8090"]
+    restart: unless-stopped
+    environment:
+      VULNWATCH_WA_API_KEY: ${WAHA_API_KEY}
+      VULNWATCH_ADMIN_EMAILS: ${VULNWATCH_ADMIN_EMAILS}
+      VULNWATCH_SMTP_HOST: ${VULNWATCH_SMTP_HOST}
+      VULNWATCH_SMTP_PORT: ${VULNWATCH_SMTP_PORT}
+      VULNWATCH_SMTP_USER: ${VULNWATCH_SMTP_USER}
+      VULNWATCH_SMTP_PASSWORD: ${VULNWATCH_SMTP_PASSWORD}
+      VULNWATCH_SMTP_FROM: ${VULNWATCH_SMTP_FROM}
+      VULNWATCH_BRAND: ${VULNWATCH_BRAND:-}
+      VULNWATCH_URL: ${VULNWATCH_URL:-}
+      # client advisory mails go out from our own Zoho mailbox (app-specific password)
+      VULNWATCH_CLIENTMAIL_HOST: ${VULNWATCH_CLIENTMAIL_HOST:-smtp.zoho.com}
+      VULNWATCH_CLIENTMAIL_PORT: ${VULNWATCH_CLIENTMAIL_PORT:-465}
+      VULNWATCH_CLIENTMAIL_USER: ${VULNWATCH_CLIENTMAIL_USER:-}
+      VULNWATCH_CLIENTMAIL_PASSWORD: ${VULNWATCH_CLIENTMAIL_PASSWORD:-}
+      VULNWATCH_CLIENTMAIL_FROM: ${VULNWATCH_CLIENTMAIL_FROM:-}
+      VULNWATCH_CLIENTMAIL_NAME: ${VULNWATCH_CLIENTMAIL_NAME:-}
+      VULNWATCH_CLIENTMAIL_BCC_SELF: ${VULNWATCH_CLIENTMAIL_BCC_SELF:-0}
+      VULNWATCH_CLIENTMAIL_SIGNATURE: ${VULNWATCH_CLIENTMAIL_SIGNATURE:-}
+      VULNWATCH_DATABASE_URL: postgresql://vulnwatch:${VULNWATCH_PG_PASSWORD}@db:5432/vulnwatch
+    ports:
+      - "127.0.0.1:8095:8090"   # host nginx proxies your dashboard hostname here
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - vulnwatch-data:/data
+    depends_on:
+      db: {condition: service_healthy}
+      waha: {condition: service_started}
+
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vulnwatch
+      POSTGRES_USER: vulnwatch
+      POSTGRES_PASSWORD: ${VULNWATCH_PG_PASSWORD}
+    volumes:
+      - vulnwatch-pg:/var/lib/postgresql   # postgres 18 image keeps data under a versioned subdirectory here
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vulnwatch -d vulnwatch"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    # no ports: only the vulnwatch and web containers reach it on the compose network
+
+  waha:
+    image: devlikeapro/waha:noweb-2026.11.1
+    restart: unless-stopped
+    environment:
+      WAHA_API_KEY: ${WAHA_API_KEY}
+      WHATSAPP_API_KEY: ${WAHA_API_KEY}
+      WAHA_DASHBOARD_USERNAME: admin
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD}
+      WHATSAPP_DEFAULT_ENGINE: NOWEB
+    ports:
+      - "127.0.0.1:3011:3000"   # never expose publicly, use an SSH tunnel
+    volumes:
+      - waha-sessions:/app/.sessions
+
+volumes:
+  vulnwatch-data:   # SQLite file kept as rollback; PostgreSQL is used when VULNWATCH_DATABASE_URL is set
+  vulnwatch-pg:
+  waha-sessions:
