@@ -1572,7 +1572,8 @@ class H(BaseHTTPRequestHandler):
         return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig.encode(), self.device_sig(email, exp).encode())
 
     def issue_code(self, email, register_name=None):
-        """Mail a code bound to this browser. Returns "wait" or "fail", or None on success (self.otp_cid is the challenge)."""
+        """Mail a code bound to this browser. Returns "wait", or None on success (self.otp_cid is the challenge).
+        The mail goes out in the background: the mail server takes seconds, and the page should not wait for it."""
         now = time.time()
         self.otp_cid = None
         with OTP_LOCK:
@@ -1587,15 +1588,22 @@ class H(BaseHTTPRequestHandler):
             OTPS[cid] = {"email": email, "h": code_hash(email, code), "exp": now + OTP_TTL, "tries": 0,
                          "register": register_name}
             OTP_SENT[email] = now
-        try:
-            send_code(email, code)
-            self.log_message("%s code sent to %s", "register" if register_name else "login", email)
-        except Exception as e:
-            self.log_message("code mail failed for %s: %s", email, e)
-            with OTP_LOCK:
+        kind = "register" if register_name else "login"
+
+        def work():
+            for attempt in (1, 2):
+                try:
+                    send_code(email, code)
+                    self.log_message("%s code sent to %s", kind, email)
+                    return
+                except Exception as e:
+                    self.log_message("code mail failed for %s (try %s): %s", email, attempt, e)
+                    if attempt == 1:
+                        time.sleep(3)
+            with OTP_LOCK:  # no mail went out: let the user ask again at once
                 OTPS.pop(cid, None)
                 OTP_SENT.pop(email, None)
-            return "fail"
+        threading.Thread(target=work, daemon=True).start()
         self.otp_cid = cid
         return None
 
@@ -1732,11 +1740,8 @@ class H(BaseHTTPRequestHandler):
                 err = self.issue_code(email)
                 if err == "wait":  # answered like every other case below; the cooldown is only logged
                     self.log_message("login code asked again within %ss for %s", OTP_RESEND, email)
-                if err == "fail":
-                    return self.send(500, login_page("Could not send the mail. Try again later.", "err", email))
             else:
                 self.log_message("login code asked for unknown or disabled address: %s", email)
-                time.sleep(1)
             # same answer either way, so the page does not reveal which addresses have accounts
             return self.code_page(email, self.otp_cid)
         if path == "/register":
@@ -1746,13 +1751,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, login_page("Enter your name and a valid email.", "regerr", email, name))
             u = user_row(email)
             if u and not u["active"]:
-                time.sleep(1)
                 return self.code_page(email)
             err = self.issue_code(email, None if u else name)
             if err == "wait":
                 self.log_message("register code asked again within %ss for %s", OTP_RESEND, email)
-            if err == "fail":
-                return self.send(500, login_page("Could not send the mail. Try again later.", "regerr", email, name))
             return self.code_page(email, self.otp_cid)
         if path == "/login/verify":
             email = (f.get("email") or "").strip().lower()[:200]
