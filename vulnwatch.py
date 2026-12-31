@@ -19,6 +19,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import io
 import zipfile
@@ -36,6 +37,10 @@ KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulner
 EPSS_URL = "https://api.first.org/data/v1/epss?cve={ids}"
 UA = "vulnwatch/1.0"
 KEV_REFRESH_SECONDS = 6 * 3600
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+NVD_REFRESH_SECONDS = 24 * 3600
+NVD_PAUSE = 7         # seconds between requests; NVD allows 5 per 30 seconds without an API key
+NVD_WINDOW = 119      # days; NVD accepts at most 120 per request
 DAILY_ZIP_URL = ("https://github.com/CVEProject/cvelistV5/releases/download/"
                  "cve_{d}_at_end_of_day/{d}_delta_CVEs_at_end_of_day.zip")
 
@@ -111,6 +116,8 @@ class State:
 
     def save_cves(self, cves, rules):
         """Store every fetched record (published and rejected) for the dashboard."""
+        dbcompat.lock_cves(self.db)
+        rules = load_rules(self.db, {}) or rules  # the watchlist may have changed while the records were downloading
         for c in cves:
             r, _ = first_match(rules, c) if c.get("state") == "PUBLISHED" else (None, None)
             self.db.execute(
@@ -118,8 +125,12 @@ class State:
                    vector,cwes,products,refs,rule) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(cve_id) DO UPDATE SET state=excluded.state, published=excluded.published,
                    updated=excluded.updated, cna=excluded.cna, title=excluded.title,
-                   description=excluded.description, score=excluded.score, severity=excluded.severity,
-                   vector=excluded.vector, cwes=excluded.cwes, products=excluded.products,
+                   description=excluded.description,
+                   score=CASE WHEN excluded.score IS NULL AND cves.score_src='nvd' THEN cves.score ELSE excluded.score END,
+                   severity=CASE WHEN excluded.score IS NULL AND cves.score_src='nvd' THEN cves.severity ELSE excluded.severity END,
+                   vector=CASE WHEN excluded.score IS NULL AND cves.score_src='nvd' THEN cves.vector ELSE excluded.vector END,
+                   score_src=CASE WHEN excluded.score IS NULL THEN cves.score_src ELSE NULL END,
+                   cwes=excluded.cwes, products=excluded.products,
                    refs=excluded.refs, rule=excluded.rule""",
                 (c["id"], c.get("state"), c.get("published"), c.get("updated"), c.get("cna"), c["title"],
                  c["description"], c["score"], c["severity"], c.get("vector"), json.dumps(c["cwes"]),
@@ -129,7 +140,18 @@ class State:
                                 [(v, p, c["id"]) for v, p in c["products"]])
         self.db.commit()
 
+    def save_nvd(self, scores):
+        """scores: {cve_id: (score, severity, vector)}. Fills only CVEs without a score, or scored by NVD before."""
+        dbcompat.lock_cves(self.db)
+        have = {r[0]: r[1] for r in self.db.execute("SELECT cve_id, score FROM cves WHERE score IS NULL OR score_src='nvd'").fetchall()}
+        rows = [(s, sev, vec, i, s) for i, (s, sev, vec) in sorted(scores.items()) if i in have and have[i] != s]
+        self.db.executemany("UPDATE cves SET score=?, severity=?, vector=?, score_src='nvd' WHERE cve_id=? "
+                            "AND (score IS NULL OR (score_src='nvd' AND score<>?))", rows)
+        self.db.commit()
+        return len(rows)
+
     def save_epss(self, ep):
+        dbcompat.lock_cves(self.db)
         self.db.executemany("UPDATE cves SET epss=?, epss_pct=? WHERE cve_id=?",
                             [(e, pc, i) for i, (e, pc) in ep.items()])
         self.db.commit()
@@ -251,15 +273,22 @@ class Rule:
         self.exclude = [re.compile(k, re.I) for k in d.get("exclude", [])]
         self.min_cvss = d.get("min_cvss")
         self.alert_unscored = d.get("alert_unscored")
+        self._seen = {}  # (vendor, product) -> bool; the same products repeat across thousands of CVEs
+
+    def _product_hit(self, v, p):
+        hit = self._seen.get((v, p))
+        if hit is None:
+            hit = any(fnmatch.fnmatchcase(v, mv) and fnmatch.fnmatchcase(p, mp) for mv, mp in self.match)
+            self._seen[(v, p)] = hit
+        return hit
 
     def hits(self, cve):
-        text = f"{cve['title']}\n{cve['description']}"
+        text = f"{cve['title']}\n{cve['description']}" if self.exclude or self.keywords else ""
         if any(x.search(text) for x in self.exclude):
             return None
         for v, p in cve["products"]:
-            for mv, mp in self.match:
-                if fnmatch.fnmatchcase(v, mv) and fnmatch.fnmatchcase(p, mp):
-                    return f"{v}:{p}"
+            if self._product_hit(v, p):
+                return f"{v}:{p}"
         for k in self.keywords:
             m = k.search(text)
             if m:
@@ -664,19 +693,127 @@ def import_history(rules, state, days):
     return total
 
 
-def rematch_all(rules, db):
-    """Recompute the matched rule of every stored CVE (after the watchlist changes)."""
-    rows = db.execute("SELECT cve_id, title, description, products, state FROM cves").fetchall()
+def _match_rows(rules, rows):
+    """rows of (cve_id, title, description, products, stored rule) -> [(new rule or None, cve_id)] for those that differ."""
     changes = []
-    for cid, title, desc, prods, st in rows:
-        if st != "PUBLISHED":
-            continue
+    for cid, title, desc, prods, old in rows:
         c = {"title": title or "", "description": desc or "", "products": [tuple(x) for x in json.loads(prods or "[]")]}
         r, _ = first_match(rules, c)
-        changes.append((r.name if r else None, cid))
+        new = r.name if r else None
+        if new != old:
+            changes.append((new, cid))
+    return changes
+
+
+def rematch_changed(rules, db, changed=None, old_name=None):
+    """Update stored matches after one rule was added, edited or deleted, looking only at CVEs it can affect:
+    those stored under its old name and those its new version hits. rules: the whole watchlist after the change.
+    Runs inside the caller's transaction (call lock_cves before touching the rules) and does not commit."""
+    ids = set()
+    if old_name is not None:
+        ids.update(r[0] for r in db.execute("SELECT cve_id FROM cves WHERE rule=?", (old_name,)))
+    if changed is not None:
+        for v, p in db.execute("SELECT DISTINCT vendor, product FROM products").fetchall():
+            if changed._product_hit(v, p):
+                ids.update(r[0] for r in db.execute("SELECT cve_id FROM products WHERE vendor=? AND product=?", (v, p)))
+        if changed.keywords:
+            for cid, title, desc in db.execute("SELECT cve_id, title, description FROM cves WHERE state='PUBLISHED'"):
+                text = f"{title or ''}\n{desc or ''}"
+                if any(k.search(text) for k in changed.keywords):
+                    ids.add(cid)
+    ids, changes = sorted(ids), []
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        changes += _match_rows(rules, db.execute(
+            "SELECT cve_id, title, description, products, rule FROM cves WHERE state='PUBLISHED' "
+            f"AND cve_id IN ({','.join('?' * len(part))})", part).fetchall())
+    db.executemany("UPDATE cves SET rule=? WHERE cve_id=?", changes)
+
+
+def rematch_all(rules, db):
+    """Recompute the matched rule of every stored CVE (after the watchlist changes). Writes only rows that change."""
+    dbcompat.lock_cves(db)
+    rows = db.execute("SELECT cve_id, title, description, products, rule FROM cves WHERE state='PUBLISHED'").fetchall()
+    changes = _match_rows(rules, rows)
     db.executemany("UPDATE cves SET rule=? WHERE cve_id=?", changes)
     db.commit()
-    return sum(1 for r, _ in changes if r)
+    return db.execute("SELECT count(*) FROM cves WHERE rule IS NOT NULL").fetchone()[0]
+
+
+def nvd_score(cve):
+    """(score, severity, vector) of an NVD record, or None. Highest CVSS v3/v4 score; v2 only when there is nothing newer."""
+    metrics = cve.get("metrics") or {}
+    for keys in (("cvssMetricV40", "cvssMetricV31", "cvssMetricV30"), ("cvssMetricV2",)):
+        found = [m["cvssData"] for k in keys for m in metrics.get(k) or [] if (m.get("cvssData") or {}).get("baseScore") is not None]
+        if found:
+            d = max(found, key=lambda x: float(x["baseScore"]))
+            s = float(d["baseScore"])
+            return s, (d.get("baseSeverity") or sev_from_score(s)).upper(), d.get("vectorString")
+    return None
+
+
+def nvd_fetch(params):
+    """All scored CVEs of one NVD query, page by page: {cve_id: (score, severity, vector)}."""
+    out, start = {}, 0
+    while True:
+        d = http_get_json(f"{NVD_URL}?{urllib.parse.urlencode({**params, 'startIndex': start})}", timeout=90)
+        if d is None:  # NVD answers a bad request with 404
+            raise RuntimeError(f"NVD rejected the query {params}")
+        vulns = d.get("vulnerabilities", [])
+        for v in vulns:
+            s = nvd_score(v["cve"])
+            if s:
+                out[v["cve"]["id"]] = s
+        start += len(vulns)
+        time.sleep(NVD_PAUSE)
+        if not vulns or start >= d.get("totalResults", 0):
+            return out
+
+
+def _nvd_time(d):
+    return d.strftime("%Y-%m-%dT%H:%M:%S.000")
+
+
+def run_nvd(state):
+    """Once a day: take the scores NVD added since the last run. Sends no alerts."""
+    now = datetime.now(timezone.utc)
+    if time.time() - float(state.get("nvd_tried", "0")) < 3600:  # NVD is often down; try again after an hour
+        return 0
+    last = state.get("nvd_until")
+    since = datetime.fromisoformat(last) if last else now - timedelta(days=2)
+    if last and (now - since).total_seconds() < NVD_REFRESH_SECONDS:
+        return 0
+    state.set("nvd_tried", time.time())  # commits, so no transaction stays open during the download
+    since = max(since - timedelta(hours=1), now - timedelta(days=NVD_WINDOW))
+    n = state.save_nvd(nvd_fetch({"lastModStartDate": _nvd_time(since), "lastModEndDate": _nvd_time(now), "resultsPerPage": 2000}))
+    state.set("nvd_until", now.isoformat())
+    log(f"NVD: {n} scores added or changed")
+    return n
+
+
+def nvd_backfill(state):
+    """Look up every stored CVE that has no score, by publish date. Sends no alerts."""
+    now, total = datetime.now(timezone.utc), 0
+    todo = sorted((r[1][:10], r[0]) for r in state.db.execute(
+        "SELECT cve_id, published FROM cves WHERE state='PUBLISHED' AND score IS NULL AND published IS NOT NULL").fetchall())
+    state.db.commit()
+    log(f"NVD: {len(todo)} stored CVEs have no score")
+    while todo:
+        start = datetime.fromisoformat(todo[0][0]).replace(tzinfo=timezone.utc)
+        end = min(start + timedelta(days=NVD_WINDOW), now)
+        part = [i for d, i in todo if d <= end.date().isoformat()]
+        todo = todo[len(part):]
+        if len(part) <= 5:
+            got = {}
+            for i in part:
+                got.update(nvd_fetch({"cveId": i}))
+        else:
+            got = nvd_fetch({"pubStartDate": _nvd_time(start), "pubEndDate": _nvd_time(end), "resultsPerPage": 2000})
+        n = state.save_nvd({i: got[i] for i in part if i in got})
+        total += n
+        log(f"NVD: published {start.date()} to {end.date()}: {n} of {len(part)} scored")
+    state.set("nvd_until", now.isoformat())
+    return total
 
 
 def run_kev(cfg, rules, state, dry_run=False, force=False):
@@ -775,6 +912,7 @@ def main():
     sub.add_parser("wa-groups", help="list WhatsApp groups of the linked number, to find group_id")
     im = sub.add_parser("import", help="load the last N days of CVE records into the dashboard (sends no alerts)")
     im.add_argument("--days", type=int, default=30)
+    sub.add_parser("nvd", help="look up every stored CVE without a score in NVD (sends no alerts)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -830,6 +968,10 @@ def main():
         log(f"import done: {n} records stored")
         return
 
+    if args.cmd == "nvd":
+        log(f"NVD: {nvd_backfill(state)} scores filled in")
+        return
+
     if args.cmd == "backfill":
         since = (datetime.now(timezone.utc) - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%S")
         alerts = run_cves(cfg, rules, state, dry_run=not args.send, since=since)
@@ -856,6 +998,11 @@ def main():
                 log(f"{n} client mail drafts created")
         except Exception as e:
             log(f"client drafts failed: {e}")
+            state.db.rollback()
+        try:
+            run_nvd(state)
+        except Exception as e:
+            log(f"NVD job failed, next try in an hour: {e}")
             state.db.rollback()
 
     if args.cmd == "poll":

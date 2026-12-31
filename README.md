@@ -32,6 +32,7 @@ Login
 | CVEProject/cvelistV5 `deltaLog.json` (official CVE List on GitHub) | every new or updated CVE record | refreshed about every 7 min, keeps 30 days |
 | CVE Services API `cveawg.mitre.org` | same records, used when GitHub rate limits | per record |
 | CISA KEV catalog | CVEs exploited in the wild | checked every 6 h |
+| NVD | CVSS score for CVEs whose own record has none (often weeks later) | daily |
 | FIRST EPSS | chance of exploitation in the next 30 days | per alert |
 
 ## Alert tiers (CVSS base score)
@@ -147,7 +148,7 @@ Do not put the dashboard on the open internet. Anyone who can reach it can regis
 ### 7. First login
 
 1. Open the dashboard and enter an email from `VULNWATCH_ADMIN_EMAILS`.
-2. An 8 digit code arrives by mail. It is valid for 10 minutes.
+2. A 5 digit code arrives by mail. It is valid for 10 minutes.
 3. Enter the code. You are logged in as admin.
 
 Other people register with their own email and become read-only members. An admin can change roles on the Users page.
@@ -197,6 +198,7 @@ Run them as `docker compose exec vulnwatch python3 /app/vulnwatch.py <command>`:
 | `poll` | one check for new CVEs and KEV entries |
 | `loop --interval 600` | poll forever (the container runs this) |
 | `import --days 30` | load history into the dashboard, no alerts |
+| `nvd` | look up every stored CVE without a score in NVD, no alerts |
 | `backfill --days 3` | show what would have alerted, sends nothing |
 | `backfill --days 3 --send` | send those alerts |
 | `check CVE-XXXX-YYYY` | show which rule matches one CVE |

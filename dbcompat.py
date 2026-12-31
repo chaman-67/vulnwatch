@@ -7,6 +7,8 @@ case-insensitive, PostgreSQL LIKE is not).
 """
 import os
 import sqlite3
+import threading
+import time
 
 DATABASE_URL = os.environ.get("VULNWATCH_DATABASE_URL", "").strip()
 
@@ -92,10 +94,42 @@ def _pg_sql(sql):
     return sql.replace("%", "%%").replace("?", "%s").replace(" LIKE ", " ILIKE ")
 
 
+# Idle PostgreSQL connections kept for reuse: opening one costs more than most dashboard queries.
+_POOL, _POOL_LOCK = [], threading.Lock()
+POOL_SIZE, POOL_IDLE = 8, 60  # connections kept, seconds one may sit idle before it is dropped
+
+
+def _pool_get():
+    """A healthy idle connection, or None."""
+    while True:
+        with _POOL_LOCK:
+            if not _POOL:
+                return None
+            c, since = _POOL.pop()
+        if time.monotonic() - since < POOL_IDLE:
+            try:  # the database may have restarted since
+                c.execute("SELECT 1")
+                c.rollback()
+                return c
+            except Exception:
+                pass
+        c.close()
+
+
+def _pool_put(c):
+    from psycopg.pq import TransactionStatus
+    if not c.closed and c.info.transaction_status == TransactionStatus.IDLE:
+        with _POOL_LOCK:
+            if len(_POOL) < POOL_SIZE:
+                _POOL.append((c, time.monotonic()))
+                return
+    c.close()
+
+
 class PGConnection:
     def __init__(self, url):
         import psycopg  # only needed in PostgreSQL mode
-        self.c = psycopg.connect(url, row_factory=_row_factory)
+        self.c = _pool_get() or psycopg.connect(url, row_factory=_row_factory)
 
     def execute(self, sql, args=()):
         cur = self.c.cursor()
@@ -128,7 +162,7 @@ class PGConnection:
             else:
                 self.c.commit()
         finally:
-            self.c.close()
+            _pool_put(self.c)
 
 
 def connect(sqlite_path, rows=False):
@@ -141,6 +175,16 @@ def connect(sqlite_path, rows=False):
     return c
 
 
+def lock_cves(conn):
+    """Let one writer at a time change many rows of cves; released at commit or rollback.
+    Without it two bulk updates lock the same rows in a different order and PostgreSQL reports a deadlock.
+    On SQLite it takes the write lock up front, so a read before the first write sees the latest data."""
+    if is_pg():
+        conn.execute("SELECT pg_advisory_xact_lock(7683001)")
+    elif not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def init_schema(conn):
     if not is_pg():
         conn.execute("PRAGMA journal_mode=WAL")
@@ -148,8 +192,13 @@ def init_schema(conn):
         conn.execute(s)
     if is_pg():
         conn.execute("ALTER TABLE kev ADD COLUMN IF NOT EXISTS info TEXT")
+        conn.execute("ALTER TABLE cves ADD COLUMN IF NOT EXISTS score_src TEXT")  # 'nvd', or NULL = the CVE record itself
+        # newest first, the default order of the CVE list (SQLite has no NULLS LAST in an index)
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_cves_latest ON cves(published DESC NULLS LAST) WHERE state='PUBLISHED'")
     else:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(kev)")}
         if "info" not in cols:
             conn.execute("ALTER TABLE kev ADD COLUMN info TEXT")
+        if "score_src" not in {r[1] for r in conn.execute("PRAGMA table_info(cves)")}:
+            conn.execute("ALTER TABLE cves ADD COLUMN score_src TEXT")
     conn.commit()

@@ -8,6 +8,7 @@ Members can read everything; only admins change the watchlist, channels, WhatsAp
 """
 import argparse
 import csv
+import gzip
 import hashlib
 import hmac
 import html
@@ -36,7 +37,7 @@ E = html.escape
 TIER_SQL = ("CASE WHEN score IS NULL THEN 'UNSCORED' WHEN score>=9 THEN 'HIGH' WHEN score>=8 THEN 'AVERAGE' "
             "WHEN score>=7 THEN 'WARNING' ELSE 'LOW' END")
 TIER_COLOR = {"HIGH": "#dc3c3d", "AVERAGE": "#f18a59", "WARNING": "#fbb315", "LOW": "#5f5f5f", "UNSCORED": "#5f5f5f"}
-TIER_LABEL = {"HIGH": "High", "AVERAGE": "Average", "WARNING": "Warning", "LOW": "Below 7", "UNSCORED": "Unscored"}
+TIER_LABEL = {"HIGH": "High", "AVERAGE": "Average", "WARNING": "Warning", "LOW": "Below 7", "UNSCORED": "Awaiting score"}
 PAGE_SIZE = 50
 SESSION_HOURS = 12
 
@@ -49,7 +50,10 @@ SMTP = {}
 OTP_TTL = 600          # seconds a code stays valid
 OTP_MAX_TRIES = 5
 OTP_RESEND = 60        # seconds between two codes for the same address
-OTP_DIGITS = 8         # long enough that 5 tries per code and one code a minute cannot be guessed, so no account lock is needed
+OTP_DIGITS = 5         # short, so wrong codes are also limited per address, see OTP_MAX_FAILS
+OTP_MAX_FAILS = 10     # wrong codes per address in 24 hours; browsers that logged in before are exempt
+DEVICE_DAYS = 90       # how long a browser counts as "logged in before"
+OTP_FAILS = {}         # email -> times of wrong codes in the last 24 hours
 # A code belongs to the browser that asked for it (challenge id in the vwc cookie). Somebody else asking for a
 # code for the same address, or guessing, does not use up or replace the real user's code.
 OTPS = {}              # challenge id -> {"email", "h": hmac of code, "exp": ts, "tries": n, "register": name}
@@ -71,6 +75,16 @@ def meta(c, key, default=None):
 def set_meta(c, key, value):
     c.execute("INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
     c.commit()
+
+
+def same_rule(c, body):
+    """True when the watchlist already has a rule that matches exactly the same things."""
+    key = lambda b: {k: v for k, v in b.items() if k != "name"}
+    return any(key(json.loads(r[0])) == key(body) for r in c.execute("SELECT body FROM rules").fetchall())
+
+
+def watched_count(c):
+    return c.execute("SELECT count(*) FROM cves WHERE rule IS NOT NULL").fetchone()[0]
 
 
 def tier_of(score):
@@ -227,6 +241,7 @@ details.custom[open]{display:inline-flex;gap:8px;align-items:center}
 .hbar{height:9px;border-radius:0 4px 4px 0;background:#4f46e5}
 .flash{background:#ecfdf3;border:1px solid #abefc6;color:#05603a;padding:10px 14px;border-radius:3px;margin-bottom:18px}
 .flash.err{background:#fef3f2;border-color:#fecdca;color:#912018}
+body.busy,body.busy button{cursor:progress}body.busy form button{opacity:.55}
 details summary{cursor:pointer;color:var(--t2);font-size:12.5px;margin-top:8px}
 .metrics{display:flex;flex-wrap:wrap;border-bottom:1px solid var(--line)}
 .metrics>div{padding:12px 18px;display:flex;align-items:center;gap:10px;font-size:15px;border-right:1px solid var(--line)}
@@ -247,6 +262,12 @@ document.querySelectorAll('[data-tip]').forEach(el=>{
  el.addEventListener('mousemove',e=>{tip.textContent=el.dataset.tip;tip.style.display='block';
   tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=(e.clientY+14)+'px'});
  el.addEventListener('mouseleave',()=>tip.style.display='none');});
+let busy=false;
+document.addEventListener('submit',e=>{
+ if(e.defaultPrevented||e.target.method!=='post')return;
+ if(busy){e.preventDefault();return;}
+ busy=true;document.body.classList.add('busy');});
+addEventListener('pageshow',()=>{busy=false;document.body.classList.remove('busy');});
 """
 
 ICON = {
@@ -311,8 +332,10 @@ def card(title, body, right="", flush=False):
 
 def badge(score):
     t = tier_of(score)
-    s = f"{score:.1f}" if score is not None else "N/A"
-    return f'<span class="sev {t}">{s} {TIER_LABEL[t] if score is not None else ""}</span>'
+    if score is None:
+        return '<span class="sev UNSCORED" title="No CVSS score published yet by the vendor, CISA or NVD">Awaiting score</span>'
+    s = f"{score:.1f}"
+    return f'<span class="sev {t}">{s} {TIER_LABEL[t]}</span>'
 
 
 def kev_badge():
@@ -614,6 +637,8 @@ def cve_query(q):
                 args.append(v / 100 if key == "epss" else v)
             except ValueError:
                 pass
+    if q.get("scored") == "1":
+        where.append("c.score IS NOT NULL")
     if q.get("kev") == "1":
         where.append("k.cve_id IS NOT NULL")
     if q.get("hours"):
@@ -675,6 +700,7 @@ def view_cves(q):
 <select name="days">{opt('days', 'all', 'Any time')}{opt('days', '1', 'Last 24h')}{opt('days', '7', 'Last 7 days')}{opt('days', '30', 'Last 30 days')}{opt('days', '90', 'Last 90 days')}</select>
 <select name="sort">{opt('sort', '', 'Newest')}{opt('sort', 'score', 'Highest score')}{opt('sort', 'epss', 'Highest EPSS')}{opt('sort', 'updated', 'Recently updated')}</select>
 {tier_boxes}<label><input type="checkbox" name="kev" value="1" {"checked" if q.get('kev') == '1' else ""}><span class="sev KEV">KEV</span></label>
+<label><input type="checkbox" name="scored" value="1" {"checked" if q.get('scored') == '1' else ""}>Hide unscored</label>
 {f'<input type="hidden" name="hours" value="{E(q["hours"])}"><span class="tag">published in last {E(q["hours"])}h</span>' if q.get("hours") else ""}
 {f'<input type="hidden" name="pfrom" value="{E(q.get("pfrom", ""))}"><input type="hidden" name="pto" value="{E(q.get("pto", ""))}"><span class="tag">published {E(q.get("pfrom", ""))} to {E(q.get("pto", ""))} {TZ_NAME}</span>' if (q.get("pfrom") or q.get("pto")) and not q.get("hours") else ""}
 <a href="/cves">Reset</a></div></form>"""
@@ -739,6 +765,35 @@ def vector_tiles(vec):
     return f'<div class="vec">{"".join(out)}</div>' if out else ""
 
 
+EPSS_TRIED = {}  # CVE -> time of the last lookup, so a CVE without EPSS data is not asked for on every view
+
+
+def epss_quick(cid, wait=1.0):
+    """EPSS of a CVE that has none stored. The page waits at most `wait` seconds for the public API;
+    a slower answer is still saved in the background and shows on the next view."""
+    now = time.time()
+    if now - EPSS_TRIED.get(cid, 0) < 3600:
+        return None
+    if len(EPSS_TRIED) > 5000:
+        EPSS_TRIED.clear()
+    EPSS_TRIED[cid] = now
+    got = []
+
+    def work():
+        try:
+            ep = vw.epss_for([cid]).get(cid)
+            if ep:
+                got.append(ep)
+                with db() as c:
+                    c.execute("UPDATE cves SET epss=?, epss_pct=? WHERE cve_id=?", (ep[0], ep[1], cid))
+        except Exception as e:
+            vw.log(f"EPSS for {cid}: {e}")
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(wait)
+    return got[0] if got else None
+
+
 def view_cve(cid, token=None):
     with db() as c:
         r = c.execute("SELECT c.*, k.info kinfo FROM cves c LEFT JOIN kev k USING(cve_id) WHERE cve_id=?", (cid,)).fetchone()
@@ -755,9 +810,9 @@ def view_cve(cid, token=None):
         r = {"cve_id": p["id"], "state": p["state"], "published": p["published"], "updated": p["updated"], "cna": p["cna"],
              "title": p["title"], "description": p["description"], "score": p["score"], "vector": p["vector"],
              "cwes": json.dumps(p["cwes"]), "products": json.dumps(p["products"]), "refs": json.dumps(p["refs"]),
-             "rule": None, "epss": None, "epss_pct": None, "kinfo": k[0] if k else None}
+             "score_src": None, "rule": None, "epss": None, "epss_pct": None, "kinfo": k[0] if k else None}
     if r["epss"] is None:
-        ep = vw.epss_for([cid]).get(cid)
+        ep = epss_quick(cid)
         if ep:
             r = dict(r)
             r["epss"], r["epss_pct"] = ep
@@ -768,11 +823,11 @@ def view_cve(cid, token=None):
     vec = r["vector"] or ""
     ver = vec.split("/")[0].replace("CVSS:", "CVSS v") if vec.startswith("CVSS:") else "CVSS"
     epss = f'<span class="sev EPSS">{r["epss"]:.4f}</span>' if r["epss"] is not None else '<span class="sev NA">N/A</span>'
-    metrics = (f'<div class="metrics"><div class="on">{E(ver)} {badge(r["score"])}</div>'
+    metrics = (f'<div class="metrics"><div class="on">{E(ver)} {badge(r["score"])}{" <span class='muted small'>scored by NVD</span>" if r["score_src"] == "nvd" else ""}</div>'
                f'<div>KEV <span class="sev {"YES" if kev else "NA"}">{"yes" if kev else "no"}</span></div>'
                f'<div>EPSS {epss}'
                f'{" <span class=muted small>top " + str(max(1, round(100 - r["epss_pct"] * 100))) + "%</span>" if r["epss_pct"] is not None else ""}</div></div>'
-               f'{vector_tiles(vec) or "<p class=muted style=padding:14px>No CVSS vector in the record yet.</p>"}')
+               f'{vector_tiles(vec) or "<p class=muted style=padding:14px>No CVSS vector published yet.</p>"}')
     kev_card = ""
     if kev:
         kev_card = card('Exploited in the wild <span class="sev KEV">CISA KEV</span>',
@@ -1182,23 +1237,23 @@ let last=0;
 """
 
 EMAIL_FORM = """<div class="authtabs"><a class="on" href="/login">Log in</a><a href="/register">Register</a></div>
-<p class="muted" style="margin-top:0">Log in with your email. We mail you an 8 digit code.</p>
+<p class="muted" style="margin-top:0">Log in with your email. We mail you a 5 digit code.</p>
 <form method="post" action="/login"><p><input type="email" name="email" placeholder="you@company.com" value="{email}"
 style="width:100%" autofocus required></p><button style="width:100%">Send login code</button></form>
 <p class="muted" style="margin:18px 0 0;text-align:center">First time here? Register once, then log in.</p>
 <a class="btn-alt" href="/register">Create an account</a>"""
 
 REGISTER_FORM = """<div class="authtabs"><a href="/login">Log in</a><a class="on" href="/register">Register</a></div>
-<p class="muted" style="margin-top:0">Create an account. We mail an 8 digit code to confirm the address.</p>
+<p class="muted" style="margin-top:0">Create an account. We mail a 5 digit code to confirm the address.</p>
 <form method="post" action="/register"><p><input name="name" placeholder="Your name" value="{name}" style="width:100%" required maxlength="80"></p>
 <p><input type="email" name="email" placeholder="you@company.com" value="{email}" style="width:100%" required></p>
 <button style="width:100%">Register and send code</button></form>
 <p class="small muted" style="margin-bottom:0">Already registered? <a href="/login">Log in</a></p>"""
 
-CODE_FORM = """<p class="muted small" style="margin-top:0">An 8 digit code was mailed to <b>{email}</b> if it can log in or register.
+CODE_FORM = """<p class="muted small" style="margin-top:0">A 5 digit code was mailed to <b>{email}</b> if it can log in or register.
 It is valid for 10 minutes. Check spam too.</p>
 <form method="post" action="/login/verify"><input type="hidden" name="email" value="{email}">
-<p><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{8}}" maxlength="8" placeholder="8 digit code"
+<p><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{5}}" maxlength="5" placeholder="5 digit code"
 style="width:100%;letter-spacing:6px;font-size:20px;text-align:center" autofocus required></p><button style="width:100%">Continue</button></form>
 <p class="small"><a href="/login">Use another email or send a new code</a></p>"""
 
@@ -1459,6 +1514,10 @@ def send_code(email, code):
 
 # ---------------------------------------------------------------- server
 
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 drops connections when several requests arrive together
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "vulnwatch"
     sys_version = ""
@@ -1499,6 +1558,18 @@ class H(BaseHTTPRequestHandler):
             if k == name:
                 return v
         return ""
+
+    def device_sig(self, email, exp):
+        return hmac.new(SECRET, f"device|{email}|{exp}".encode(), hashlib.sha256).hexdigest()
+
+    def device_cookie(self, email):
+        exp = str(int(time.time()) + DEVICE_DAYS * 86400)
+        return f"vwd={exp}.{self.device_sig(email, exp)}; Path=/login; Max-Age={DEVICE_DAYS * 86400}; HttpOnly; Secure; SameSite=Strict"
+
+    def known_device(self, email):
+        """True when this browser completed a login for this address before, so an attacker cannot lock its owner out."""
+        exp, _, sig = self.cookie("vwd").partition(".")
+        return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig.encode(), self.device_sig(email, exp).encode())
 
     def issue_code(self, email, register_name=None):
         """Mail a code bound to this browser. Returns "wait" or "fail", or None on success (self.otp_cid is the challenge)."""
@@ -1546,6 +1617,11 @@ class H(BaseHTTPRequestHandler):
         b = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if len(b) > 1400 and ctype.startswith("text/"):
+            self.send_header("Vary", "Accept-Encoding")
+            if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                b = gzip.compress(b, 5)
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1560,7 +1636,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(303)
         self.send_header("Location", to)
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            for x in v if isinstance(v, list) else [v]:
+                self.send_header(k, x)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -1681,17 +1758,27 @@ class H(BaseHTTPRequestHandler):
             email = (f.get("email") or "").strip().lower()[:200]
             code = (f.get("code") or "").strip()
             reg = None
+            known = self.known_device(email)
             with OTP_LOCK:
                 now = time.time()
+                for k in list(OTP_FAILS):
+                    OTP_FAILS[k] = [t for t in OTP_FAILS[k] if now - t < 86400]
+                    if not OTP_FAILS[k]:
+                        del OTP_FAILS[k]
                 cid = self.cookie("vwc")
                 cur = OTPS.get(cid)
                 ok = False
-                if cur and cur["email"] == email and now < cur["exp"] and cur["tries"] < OTP_MAX_TRIES:
+                if not known and len(OTP_FAILS.get(email, ())) >= OTP_MAX_FAILS:
+                    # same answer as a wrong code, so the page does not show that the address exists
+                    self.log_message("login blocked, %s wrong codes in 24h for %s", OTP_MAX_FAILS, email)
+                elif cur and cur["email"] == email and now < cur["exp"] and cur["tries"] < OTP_MAX_TRIES:
                     cur["tries"] += 1
                     ok = hmac.compare_digest(cur["h"], code_hash(email, code))
                     if ok:
                         reg = cur.get("register")
                         OTPS.pop(cid, None)
+                    elif not known:
+                        OTP_FAILS.setdefault(email, []).append(now)
                 elif cur and now >= cur["exp"]:
                     OTPS.pop(cid, None)
             if ok:
@@ -1707,7 +1794,7 @@ class H(BaseHTTPRequestHandler):
                 if not u or not u["active"]:
                     return self.send(401, login_page("This account is disabled.", "err", email))
                 self.log_message("login ok for %s", email)
-                return self.redirect("/", {"Set-Cookie": self.new_cookie(email)})
+                return self.redirect("/", {"Set-Cookie": [self.new_cookie(email), self.device_cookie(email)]})
             time.sleep(1)
             self.log_message("code wrong or expired for %s", email)
             return self.send(401, login_page("Wrong or expired code.", "err", email))
@@ -1726,19 +1813,23 @@ class H(BaseHTTPRequestHandler):
                 if not v or v == "*":  # never create a catch-all rule from a bare request
                     return self.redirect("/watchlist?" + urllib.parse.urlencode({"msg": "Pick a vendor to watch."}))
                 name = v if p == "*" else f"{v} {p}"
+                body = {"name": name, "match": [{"vendor": v, "product": p}]}
                 with db() as c:
+                    dbcompat.lock_cves(c)  # a second click waits here, then finds the rule already saved
+                    if same_rule(c, body):
+                        return self.redirect("/watchlist?" + urllib.parse.urlencode({"msg": f"Already watching {name}."}))
                     pos = (c.execute("SELECT max(pos) FROM rules").fetchone()[0] or 0) + 1
-                    c.execute("INSERT INTO rules (pos, body) VALUES (?,?)",
-                              (pos, json.dumps({"name": name, "match": [{"vendor": v, "product": p}]})))
-                    c.commit()
-                    n = vw.rematch_all(vw.load_rules(c, CFG), c)
+                    c.execute("INSERT INTO rules (pos, body) VALUES (?,?)", (pos, json.dumps(body)))
+                    vw.rematch_changed(vw.load_rules(c, CFG), c, changed=vw.Rule(body))
+                    n = watched_count(c)
                 return self.redirect("/watchlist?" + urllib.parse.urlencode({"msg": f"Watching {name}. {n} stored CVEs match the watchlist."}))
             if path == "/watchlist/delete":
                 with db() as c:
-                    c.execute("DELETE FROM rules WHERE id=?", (f.get("id"),))
-                    c.commit()
-                    rules = vw.load_rules(c, CFG)
-                    vw.rematch_all(rules, c)
+                    dbcompat.lock_cves(c)
+                    old = c.execute("SELECT body FROM rules WHERE id=?", (f.get("id"),)).fetchone()
+                    if old:
+                        c.execute("DELETE FROM rules WHERE id=?", (f.get("id"),))
+                        vw.rematch_changed(vw.load_rules(c, CFG), c, old_name=json.loads(old[0])["name"])
                 return self.redirect("/watchlist?msg=Rule+deleted")
             if path.startswith("/wa/"):
                 return self.wa_action(path[4:], f)
@@ -1786,13 +1877,20 @@ class H(BaseHTTPRequestHandler):
         if f.get("no_unscored") == "1":
             body["alert_unscored"] = False
         with db() as c:
+            dbcompat.lock_cves(c)
+            old = None
             if f.get("id"):
+                old = c.execute("SELECT body FROM rules WHERE id=?", (f["id"],)).fetchone()
+                if not old:
+                    return self.redirect("/watchlist?msg=That+rule+no+longer+exists")
                 c.execute("UPDATE rules SET body=? WHERE id=?", (json.dumps(body), f["id"]))
             else:
+                if same_rule(c, body):
+                    return self.redirect("/watchlist?" + urllib.parse.urlencode({"msg": f"A rule with the same matches as {name} already exists."}))
                 pos = (c.execute("SELECT max(pos) FROM rules").fetchone()[0] or 0) + 1
                 c.execute("INSERT INTO rules (pos, body) VALUES (?,?)", (pos, json.dumps(body)))
-            c.commit()
-            n = vw.rematch_all(vw.load_rules(c, CFG), c)
+            vw.rematch_changed(vw.load_rules(c, CFG), c, changed=vw.Rule(body), old_name=json.loads(old[0])["name"] if old else None)
+            n = watched_count(c)
         return self.redirect("/watchlist?" + urllib.parse.urlencode({"msg": f"Saved {name}. {n} stored CVEs match the watchlist."}))
 
     def user_action(self, action, f):
@@ -2050,7 +2148,7 @@ def main():
     st.db.commit()
     st.db.close()  # requests open their own connections; do not leave this one idle in a transaction
     host, _, port = a.listen.rpartition(":")
-    srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), H)
+    srv = Server((host or "0.0.0.0", int(port)), H)
     vw.log(f"dashboard on http://{a.listen}")
     srv.serve_forever()
 
